@@ -1,6 +1,7 @@
 import random
 import platform
-from urllib.parse import urlparse
+import requests
+from urllib.parse import urlparse, quote_plus
 from selenium import webdriver
 from selenium.webdriver.firefox.service import Service as FireFoxService
 from selenium.webdriver.common.by import By
@@ -45,36 +46,90 @@ class Goodreads_Scraper:
         book_link = None
         driver = None
         try:
+            expected_author, expected_title = "", query
+            if " - " in query:
+                expected_author, expected_title = query.split(" - ", 1)
+            normalize = lambda value: " ".join((value or "").casefold().replace("’", "'").replace("–", "-").split())
+            try:
+                response = requests.get(
+                    "https://www.goodreads.com/book/auto_complete",
+                    params={"format": "json", "q": query},
+                    headers={
+                        "User-Agent": random.choice(self.user_agents),
+                        "Accept": "application/json, text/javascript, */*; q=0.01",
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                    timeout=12,
+                )
+                response.raise_for_status()
+                suggestions = response.json()
+                best = None
+                best_score = -1
+                if isinstance(suggestions, list):
+                    for suggestion in suggestions:
+                        title = suggestion.get("bookTitleBare") or suggestion.get("title") or ""
+                        author_data = suggestion.get("author") or {}
+                        author = author_data.get("name", "") if isinstance(author_data, dict) else str(author_data)
+                        title_score = max(
+                            fuzz.ratio(normalize(expected_title), normalize(title)),
+                            fuzz.partial_ratio(normalize(expected_title), normalize(title)),
+                            fuzz.token_set_ratio(normalize(expected_title), normalize(title)),
+                        )
+                        author_score = max(
+                            fuzz.ratio(normalize(expected_author), normalize(author)),
+                            fuzz.token_set_ratio(normalize(expected_author), normalize(author)),
+                        ) if expected_author and author else 0
+                        score = title_score + (author_score * 0.35 if expected_author and author else 0)
+                        if score > best_score:
+                            best, best_score = (suggestion, title_score, author_score), score
+                if best:
+                    suggestion, title_score, author_score = best
+                    suggestion_author = suggestion.get("author") or {}
+                    suggestion_author_name = suggestion_author.get("name", "") if isinstance(suggestion_author, dict) else str(suggestion_author)
+                    if title_score >= 75 and (not expected_author or not suggestion_author_name or author_score >= 60):
+                        book_url = suggestion.get("bookUrl") or ""
+                        if book_url:
+                            book_link = book_url if book_url.startswith("http") else f"https://www.goodreads.com{book_url}"
+                            self.diagnostic_logger.info(
+                                f"Autocomplete matched {suggestion.get('title')} by {suggestion_author_name} "
+                                f"(title {title_score}% / author {author_score}%) for {query}"
+                            )
+                if not book_link:
+                    self.diagnostic_logger.info(f"Goodreads autocomplete found no confident match for {query}; trying search page")
+            except Exception as e:
+                self.diagnostic_logger.warning(f"Goodreads autocomplete unavailable for {query}: {e}; trying search page")
+
             try:
                 if self.stop_event.is_set():
                     self.diagnostic_logger.info("Stop request detected, exiting...")
                     return []
-                self.diagnostic_logger.error(f"Creating New Driver...")
+                self.diagnostic_logger.error("Creating New Driver...")
                 driver = self.get_firexfox_driver()
-                url = f"https://www.goodreads.com/search?q={query.replace(' ', '+')}"
-                driver.get(url)
+                if not book_link:
+                    url = f"https://www.goodreads.com/search?q={quote_plus(query)}&search_type=books&page=1"
+                    driver.get(url)
 
             except Exception as e:
                 self.diagnostic_logger.error(f"Failed to create driver: {str(e)}")
                 raise Exception("Failed to create driver...")
 
+            overlay = None
+            if not book_link:
+                try:
+                    wait = WebDriverWait(driver, self.goodreads_wait_delay)
+                    self.diagnostic_logger.info("Waiting to see if Overlay is displayed...")
+                    overlay = wait.until(lambda d: self.stop_event.is_set() or EC.visibility_of_element_located((By.CLASS_NAME, "Overlay__window"))(d))
+                    if self.stop_event.is_set():
+                        self.diagnostic_logger.info("Stop request detected, exiting...")
+                        return []
+                except Exception:
+                    self.diagnostic_logger.info("No Overlay displayed, continuing...")
+
             try:
-                wait = WebDriverWait(driver, self.goodreads_wait_delay)
-                self.diagnostic_logger.info(f"Waiting to see if Overlay is displayed...")
-                overlay = wait.until(lambda driver: self.stop_event.is_set() or EC.visibility_of_element_located((By.CLASS_NAME, "Overlay__window"))(driver))
                 if self.stop_event.is_set():
                     self.diagnostic_logger.info("Stop request detected, exiting...")
                     return []
-
-            except Exception as e:
-                self.diagnostic_logger.info(f"No Overlay displayed, continuing...")
-                overlay = None
-
-            try:
-                if self.stop_event.is_set():
-                    self.diagnostic_logger.info("Stop request detected, exiting...")
-                    return []
-                if overlay:
+                if overlay and not book_link:
                     self.diagnostic_logger.info(f"Overlay displayed on search, attempting to close it...")
                     close_div = overlay.find_element(By.CLASS_NAME, "modal__close")
                     close_button = close_div.find_element(By.CSS_SELECTOR, "img[alt='Dismiss']")
@@ -85,49 +140,85 @@ class Goodreads_Scraper:
                 self.diagnostic_logger.info(f"Trying to continue")
 
             try:
-                driver.find_element(By.TAG_NAME, "body").send_keys(Keys.PAGE_DOWN)
-                candidates = driver.find_elements(
-                    By.CSS_SELECTOR,
-                    "a.BookCard__stretchedLink[href*='/book/show/'], "
-                    "a.bookTitle[href*='/book/show/'], "
-                    "tr a[href*='/book/show/']"
-                )
-                for link in candidates:
-                    if self.stop_event.is_set():
-                        return []
-                    href = link.get_attribute("href")
-                    card = link.find_element(By.XPATH, "./ancestor::*[contains(@class,'BookCard')][1]") if "BookCard" in (link.get_attribute("class") or "") else None
-                    if card is None:
-                        try:
-                            card = link.find_element(By.XPATH, "./ancestor::tr[1]")
-                        except Exception:
-                            card = link
-                    title = ""
-                    author = ""
-                    for selector in ("[data-testid='title']", ".BookCard__title", "span[itemprop='name']"):
-                        found = card.find_elements(By.CSS_SELECTOR, selector)
-                        if found:
-                            title = found[0].text.strip()
-                            if title:
-                                break
-                    for selector in ("[data-testid='author']", ".BookCard__authorName", "span[itemprop='author']"):
-                        found = card.find_elements(By.CSS_SELECTOR, selector)
-                        if found:
-                            author = found[0].text.strip()
-                            if author:
-                                break
-                    if not title:
-                        title = (link.get_attribute("aria-label") or link.text or "").strip()
-                    candidate = f"{author} - {title}" if author else title
-                    match_ratio = fuzz.ratio(candidate.lower(), query.lower())
-                    if title and (match_ratio > 90 or query.lower() in candidate.lower()):
-                        book_link = href
-                        self.diagnostic_logger.info(
-                            f"Found: {title} by {author} as {match_ratio}% match for {query}"
-                        )
-                        break
                 if not book_link:
-                    self.diagnostic_logger.info(f"No matching book found for {query}")
+
+                    driver.find_element(By.TAG_NAME, "body").send_keys(Keys.PAGE_DOWN)
+                    rows = driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "tr[itemscope][itemtype*='schema.org/Book'], tr[itemscope]"
+                    )
+                    candidates = []
+                    for row in rows:
+                        links = row.find_elements(By.CSS_SELECTOR, "a[href*='/book/show/']")
+                        if links:
+                            candidates.append((row, links[0]))
+
+                    if not candidates:
+                        links = driver.find_elements(
+                            By.CSS_SELECTOR,
+                            "a[href*='/book/show/'], a.BookCard__stretchedLink"
+                        )
+                        for link in links:
+                            try:
+                                row = link.find_element(By.XPATH, "./ancestor::tr[1]")
+                            except Exception:
+                                try:
+                                    row = link.find_element(By.XPATH, "./ancestor::*[contains(@class,'BookCard')][1]")
+                                except Exception:
+                                    row = link
+                            candidates.append((row, link))
+
+                    for card, link in candidates:
+                        if self.stop_event.is_set():
+                            return []
+                        href = link.get_attribute("href") or ""
+                        if "/book/show/" not in href:
+                            continue
+                        title = ""
+                        author = ""
+                        for selector in (
+                            "span[itemprop='name']", "[data-testid='title']",
+                            ".BookCard__title", "a.bookTitle", "a[href*='/book/show/']"
+                        ):
+                            found = card.find_elements(By.CSS_SELECTOR, selector)
+                            if found:
+                                title = (found[0].text or found[0].get_attribute("aria-label") or "").strip()
+                                if title:
+                                    break
+                        for selector in (
+                            ".authorName", "[data-testid='author']",
+                            ".BookCard__authorName", "span[itemprop='author']"
+                        ):
+                            found = card.find_elements(By.CSS_SELECTOR, selector)
+                            if found:
+                                author = found[0].text.strip()
+                                if author:
+                                    break
+                        if not title:
+                            title = (link.get_attribute("aria-label") or link.text or "").strip()
+                        if not title:
+                            continue
+
+                        title_score = max(
+                            fuzz.ratio(normalize(expected_title), normalize(title)),
+                            fuzz.partial_ratio(normalize(expected_title), normalize(title)),
+                            fuzz.token_set_ratio(normalize(expected_title), normalize(title)),
+                        )
+                        author_score = max(
+                            fuzz.ratio(normalize(expected_author), normalize(author)),
+                            fuzz.token_set_ratio(normalize(expected_author), normalize(author)),
+                        ) if expected_author and author else 0
+                        matched = title_score >= 78 and (
+                            not expected_author or not author or author_score >= 65
+                        )
+                        if matched:
+                            book_link = href if href.startswith("http") else f"https://www.goodreads.com{href}"
+                            self.diagnostic_logger.info(
+                                f"Found: {title} by {author} (title {title_score}% / author {author_score}%) for {query}"
+                            )
+                            break
+                    if not book_link:
+                        self.diagnostic_logger.info(f"No matching book found for {query}")
             except Exception as e:
                 self.diagnostic_logger.error(f"Error trying to get Goodreads search result link: {str(e)}")
 
