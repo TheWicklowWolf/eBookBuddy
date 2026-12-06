@@ -27,24 +27,21 @@ class Goodreads_Scraper:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36 Edg/111.0.1661.62",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.93 Safari/537.36",
         ]
-        self.firexfox_options = webdriver.FirefoxOptions()
-        self.firexfox_options.add_argument("--no-sandbox")
-        self.firexfox_options.add_argument("--disable-dev-shm-usage")
-        self.firexfox_options.add_argument("--avoid-stats=true")
-        self.firexfox_options.add_argument("--window-size=1280,768")
+        self.firefox_headless = "linux" not in platform.platform().lower()
         if "linux" in platform.platform().lower():
             display = Display(backend="xvfb", visible=False, size=(1280, 768))
             display.start()
-        else:
-            self.firexfox_options.add_argument("--headless")
-
     def get_firexfox_driver(self):
-        firexfox_options = self.firexfox_options
-        firexfox_options.add_argument(f"--user-agent={random.choice(self.user_agents)}")
+        firefox_options = webdriver.FirefoxOptions()
+        firefox_options.add_argument("--no-sandbox")
+        firefox_options.add_argument("--disable-dev-shm-usage")
+        firefox_options.add_argument("--window-size=1280,768")
+        firefox_options.add_argument(f"--user-agent={random.choice(self.user_agents)}")
+        if self.firefox_headless:
+            firefox_options.add_argument("--headless")
         if "linux" in platform.platform().lower():
-            return webdriver.Firefox(options=firexfox_options, service=FireFoxService(GeckoDriverManager().install()))
-        else:
-            return webdriver.Firefox(options=firexfox_options)
+            return webdriver.Firefox(options=firefox_options, service=FireFoxService(GeckoDriverManager().install()))
+        return webdriver.Firefox(options=firefox_options)
 
     def goodreads_recommendations(self, query):
         similar_books = []
@@ -91,32 +88,51 @@ class Goodreads_Scraper:
                 self.diagnostic_logger.info(f"Trying to continue")
 
             try:
-                driver.find_element(By.TAG_NAME, "body").send_keys(Keys.PAGE_DOWN, Keys.PAGE_DOWN)
-                table = driver.find_element(By.CLASS_NAME, "tableList")
-                search_results = table.find_elements(By.CSS_SELECTOR, "tr")
-
-                for result in search_results:
+                driver.find_element(By.TAG_NAME, "body").send_keys(Keys.PAGE_DOWN)
+                candidates = driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "a.BookCard__stretchedLink[href*='/book/show/'], "
+                    "a.bookTitle[href*='/book/show/'], "
+                    "tr a[href*='/book/show/']"
+                )
+                for link in candidates:
                     if self.stop_event.is_set():
-                        self.diagnostic_logger.info("Stop request detected, exiting...")
                         return []
-                    item_title_element = result.find_element(By.CSS_SELECTOR, "span[itemprop='name']")
-                    item_title = item_title_element.text.strip()
-
-                    author_tag = result.find_element(By.CSS_SELECTOR, "span[itemprop='author']")
-                    item_author = author_tag.find_element(By.CSS_SELECTOR, "span[itemprop='name']").text.strip()
-
-                    book_string = f"{item_author} - {item_title}"
-                    match_ratio = fuzz.ratio(book_string, query)
-                    if match_ratio > 90 or query in book_string:
-                        self.diagnostic_logger.error(f"Found: {item_title} by {item_author} as {match_ratio}% match for {query}")
-                        book_link_element = result.find_element(By.CSS_SELECTOR, "a.bookTitle")
-                        book_link = book_link_element.get_attribute("href")
+                    href = link.get_attribute("href")
+                    card = link.find_element(By.XPATH, "./ancestor::*[contains(@class,'BookCard')][1]") if "BookCard" in (link.get_attribute("class") or "") else None
+                    if card is None:
+                        try:
+                            card = link.find_element(By.XPATH, "./ancestor::tr[1]")
+                        except Exception:
+                            card = link
+                    title = ""
+                    author = ""
+                    for selector in ("[data-testid='title']", ".BookCard__title", "span[itemprop='name']"):
+                        found = card.find_elements(By.CSS_SELECTOR, selector)
+                        if found:
+                            title = found[0].text.strip()
+                            if title:
+                                break
+                    for selector in ("[data-testid='author']", ".BookCard__authorName", "span[itemprop='author']"):
+                        found = card.find_elements(By.CSS_SELECTOR, selector)
+                        if found:
+                            author = found[0].text.strip()
+                            if author:
+                                break
+                    if not title:
+                        title = (link.get_attribute("aria-label") or link.text or "").strip()
+                    candidate = f"{author} - {title}" if author else title
+                    match_ratio = fuzz.ratio(candidate.lower(), query.lower())
+                    if title and (match_ratio > 90 or query.lower() in candidate.lower()):
+                        book_link = href
+                        self.diagnostic_logger.info(
+                            f"Found: {title} by {author} as {match_ratio}% match for {query}"
+                        )
                         break
-                else:
-                    self.diagnostic_logger.info(f"No Matching book for {query}")
-
+                if not book_link:
+                    self.diagnostic_logger.info(f"No matching book found for {query}")
             except Exception as e:
-                self.diagnostic_logger.error(f"Error trying to get link: {str(e)}")
+                self.diagnostic_logger.error(f"Error trying to get Goodreads search result link: {str(e)}")
 
             try:
                 if not book_link:
@@ -149,75 +165,77 @@ class Goodreads_Scraper:
 
                 try:
                     if self.stop_event.is_set():
-                        self.diagnostic_logger.info("Stop request detected, exiting...")
                         return []
-                    element = driver.find_element(By.CLASS_NAME, "BookPage__relatedTopContent")
-                    driver.execute_script("arguments[0].scrollIntoView();", element)
+                    related = driver.find_elements(
+                        By.CSS_SELECTOR,
+                        ".BookPage__relatedTopContent, .Carousel__itemsArea, "
+                        "[class*='relatedTopContent']"
+                    )
+                    if related:
+                        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", related[0])
                     wait = WebDriverWait(driver, self.goodreads_wait_delay)
-                    self.diagnostic_logger.info(f"Waiting until Carousel is displayed...")
-                    carousel = wait.until(lambda driver: self.stop_event.is_set() or EC.visibility_of_element_located((By.CLASS_NAME, "Carousel"))(driver))
-
-                except:
-                    try:
-                        self.diagnostic_logger.info(f"Could not find Carousel on first attempt trying again...")
-                        wait = WebDriverWait(driver, self.goodreads_wait_delay)
-                        self.diagnostic_logger.info(f"Waiting until Carousel is displayed...")
-                        carousel = wait.until(lambda driver: self.stop_event.is_set() or EC.visibility_of_element_located((By.CLASS_NAME, "Carousel"))(driver))
-
-                    except Exception as e:
-                        self.diagnostic_logger.error(f"Failed to get book info: {str(e)}")
-                        raise Exception("No Valid Carousel")
+                    wait.until(lambda d: self.stop_event.is_set() or bool(
+                        d.find_elements(By.CSS_SELECTOR, ".BookCard, .CarouselGroup__item")
+                    ))
+                except Exception as e:
+                    self.diagnostic_logger.error(f"Failed waiting for Goodreads recommendations: {str(e)}")
+                    raise Exception("No Valid Carousel")
 
                 if self.stop_event.is_set():
-                    self.diagnostic_logger.info("Stop request detected, exiting...")
                     return []
 
-                next_button = driver.find_element(By.CSS_SELECTOR, 'button[aria-label="Carousel, Next page"]')
-                book_cards = carousel.find_elements(By.CLASS_NAME, "BookCard")
+                book_cards = driver.find_elements(
+                    By.CSS_SELECTOR,
+                    ".BookPage__relatedTopContent .BookCard, "
+                    ".Carousel .BookCard, .CarouselGroup__item .BookCard, "
+                    ".BookCard"
+                )
+                seen = set()
+                for card in book_cards:
+                    try:
+                        if self.stop_event.is_set():
+                            return []
+                        title_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='title'], .BookCard__title")
+                        author_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='author'], .BookCard__authorName")
+                        rating_nodes = card.find_elements(By.CSS_SELECTOR, ".AverageRating__ratingValue, [data-testid='ratingValue']")
+                        vote_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='ratingsCount'], .AverageRating__ratingsCount")
+                        image_nodes = card.find_elements(By.CSS_SELECTOR, "img.ResponsiveImage, img")
+                        title = title_nodes[0].text.strip() if title_nodes else ""
+                        author = author_nodes[0].text.strip() if author_nodes else ""
+                        rating = rating_nodes[0].text.strip() if rating_nodes else ""
+                        votes = vote_nodes[0].text.strip() if vote_nodes else ""
+                        image_url = image_nodes[0].get_attribute("src") if image_nodes else ""
+                        if not title or not author or title.casefold() in seen:
+                            continue
+                        seen.add(title.casefold())
 
-                total_cards = len(book_cards)
-                for i in range(0, total_cards, 4):
-                    book_cards = carousel.find_elements(By.CLASS_NAME, "BookCard")
-                    for card in book_cards[i : i + 4]:
+                        vote_text = votes.lower().replace(",", "").strip()
+                        multiplier = 1
+                        if vote_text.endswith("m"):
+                            multiplier, vote_text = 1_000_000, vote_text[:-1]
+                        elif vote_text.endswith("k"):
+                            multiplier, vote_text = 1_000, vote_text[:-1]
                         try:
-                            if self.stop_event.is_set():
-                                self.diagnostic_logger.info("Stop request detected, exiting...")
-                                return []
-                            title = card.find_element(By.CSS_SELECTOR, '[data-testid="title"]').text
-                            author = card.find_element(By.CSS_SELECTOR, '[data-testid="author"]').text
-                            rating = card.find_element(By.CLASS_NAME, "AverageRating__ratingValue").text
-                            votes = card.find_element(By.CSS_SELECTOR, '[data-testid="ratingsCount"]').text.strip()
-                            image = card.find_element(By.CSS_SELECTOR, "img.ResponsiveImage")
-                            image_url = image.get_attribute("src")
-                            if "m" in votes:
-                                vote_count = int(float(votes.replace("m", "").replace(",", "")) * 1000000)
-                            elif "k" in votes:
-                                vote_count = int(float(votes.replace("k", "").replace(",", "")) * 1000)
-                            else:
-                                vote_count = int(0 if votes.replace(",", "") == "" else votes.replace(",", ""))
-                            ratings_value = 0.0 if rating == "" else float(rating)
-                            if ratings_value > self.minimum_rating and vote_count > self.minimum_votes:
-                                new_book_detail = {
-                                    "Name": title,
-                                    "Author": author,
-                                    "Rating": f"Rating: {rating}",
-                                    "Votes": f"Votes: {votes}",
-                                    "Overview": "",
-                                    "Image_Link": image_url,
-                                    "Base_Book": query,
-                                    "Status": "",
-                                    "Page_Count": "",
-                                    "Published_Date": "",
-                                }
-                                similar_books.append(new_book_detail)
+                            vote_count = int(float(vote_text or 0) * multiplier)
+                            ratings_value = float(rating or 0)
+                        except ValueError:
+                            continue
 
-                        except Exception as e:
-                            self.diagnostic_logger.error(f"Failed to get book info: {str(e)}")
-
-                    if i + 4 < total_cards and next_button.is_enabled():
-                        next_button.click()
-                        self.diagnostic_logger.info(f"Checking Next Batch...")
-                        self.stop_event.wait(1)
+                        if ratings_value > self.minimum_rating and vote_count > self.minimum_votes:
+                            similar_books.append({
+                                "Name": title,
+                                "Author": author,
+                                "Rating": f"Rating: {rating}",
+                                "Votes": f"Votes: {votes}",
+                                "Overview": "",
+                                "Image_Link": image_url or "",
+                                "Base_Book": query,
+                                "Status": "",
+                                "Page_Count": "",
+                                "Published_Date": "",
+                            })
+                    except Exception as e:
+                        self.diagnostic_logger.error(f"Failed to parse Goodreads recommendation card: {str(e)}")
 
             except Exception as e:
                 self.diagnostic_logger.error(f"Error extracting data: {str(e)}")
