@@ -8,7 +8,6 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from thefuzz import fuzz
-from pyvirtualdisplay import Display
 from webdriver_manager.firefox import GeckoDriverManager
 
 
@@ -27,18 +26,16 @@ class Goodreads_Scraper:
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36 Edg/111.0.1661.62",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.93 Safari/537.36",
         ]
-        self.firefox_headless = "linux" not in platform.platform().lower()
-        if "linux" in platform.platform().lower():
-            display = Display(backend="xvfb", visible=False, size=(1280, 768))
-            display.start()
+        self.firefox_headless = True
     def get_firexfox_driver(self):
         firefox_options = webdriver.FirefoxOptions()
-        firefox_options.add_argument("--no-sandbox")
-        firefox_options.add_argument("--disable-dev-shm-usage")
-        firefox_options.add_argument("--window-size=1280,768")
+        firefox_options.add_argument("--headless")
+        firefox_options.add_argument("--width=1280")
+        firefox_options.add_argument("--height=768")
         firefox_options.add_argument(f"--user-agent={random.choice(self.user_agents)}")
-        if self.firefox_headless:
-            firefox_options.add_argument("--headless")
+        firefox_options.set_preference("permissions.default.image", 2)
+        firefox_options.set_preference("browser.cache.disk.enable", False)
+        firefox_options.set_preference("browser.cache.memory.enable", False)
         if "linux" in platform.platform().lower():
             return webdriver.Firefox(options=firefox_options, service=FireFoxService(GeckoDriverManager().install()))
         return webdriver.Firefox(options=firefox_options)
@@ -175,7 +172,10 @@ class Goodreads_Scraper:
                         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", related[0])
                     wait = WebDriverWait(driver, self.goodreads_wait_delay)
                     wait.until(lambda d: self.stop_event.is_set() or bool(
-                        d.find_elements(By.CSS_SELECTOR, ".BookCard, .CarouselGroup__item")
+                        d.find_elements(By.CSS_SELECTOR,
+                            ".BookPage__relatedTopContent .BookCard a[href*='/book/show/'], "
+                            ".BookPage__relatedTopContent .CarouselGroup__item a[href*='/book/show/'], "
+                            ".Carousel__itemsArea a[href*='/book/show/']")
                     ))
                 except Exception as e:
                     self.diagnostic_logger.error(f"Failed waiting for Goodreads recommendations: {str(e)}")
@@ -187,18 +187,23 @@ class Goodreads_Scraper:
                 book_cards = driver.find_elements(
                     By.CSS_SELECTOR,
                     ".BookPage__relatedTopContent .BookCard, "
-                    ".Carousel .BookCard, .CarouselGroup__item .BookCard, "
-                    ".BookCard"
+                    ".BookPage__relatedTopContent .CarouselGroup__item, "
+                    ".Carousel__itemsArea .BookCard, "
+                    ".CarouselGroup__item .BookCard"
                 )
                 seen = set()
                 for card in book_cards:
                     try:
                         if self.stop_event.is_set():
                             return []
-                        title_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='title'], .BookCard__title")
-                        author_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='author'], .BookCard__authorName")
-                        rating_nodes = card.find_elements(By.CSS_SELECTOR, ".AverageRating__ratingValue, [data-testid='ratingValue']")
-                        vote_nodes = card.find_elements(By.CSS_SELECTOR, "[data-testid='ratingsCount'], .AverageRating__ratingsCount")
+                        title_nodes = card.find_elements(By.CSS_SELECTOR,
+                            "[data-testid='title'], .BookCard__title, a[href*='/book/show/']")
+                        author_nodes = card.find_elements(By.CSS_SELECTOR,
+                            "[data-testid='author'], .BookCard__authorName, [class*='authorName']")
+                        rating_nodes = card.find_elements(By.CSS_SELECTOR,
+                            ".AverageRating__ratingValue, [data-testid='ratingValue'], [class*='ratingValue']")
+                        vote_nodes = card.find_elements(By.CSS_SELECTOR,
+                            "[data-testid='ratingsCount'], .AverageRating__ratingsCount")
                         image_nodes = card.find_elements(By.CSS_SELECTOR, "img.ResponsiveImage, img")
                         title = title_nodes[0].text.strip() if title_nodes else ""
                         author = author_nodes[0].text.strip() if author_nodes else ""
