@@ -10,3 +10,4 @@ selenium==4.40.0
 webdriver-manager==4.0.2
 PyVirtualDisplay==3.0
 beautifulsoup4==4.15.0
+python-socketio==5.19.0
